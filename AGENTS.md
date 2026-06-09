@@ -2,7 +2,7 @@
 
 ## プロジェクト範囲
 
-- このリポジトリは `fetch-x-posts` 用です。指定したハッシュタグとJST日時範囲に一致するXポストを、xAI Grok API の `x_keyword_search` を使って取得するPython CLIを作ります。
+- このリポジトリは `fetch-x-posts` 用です。指定したハッシュタグとJST日時範囲に一致するXポストを、xAI Grok API の `x_search` を使って取得するPython CLIを作ります。
 - 実装要件は [docs/plan.md](docs/plan.md) を正としてください。
 - 現在の [fetch_x_posts.py](fetch_x_posts.py) は試作版です。`docs/plan.md` に沿って再実装する際は、破棄または全面的に置き換えて構いません。
 
@@ -12,6 +12,8 @@
 - xAI APIキーは `XAI_API_KEY` 環境変数から読み込んでください。
 - ユーザーが明示的に依頼するまで、実APIを呼び出す実行や検証は行わないでください。
 - API呼び出し部分と、ローカルでテストできるロジックは分離してください。
+- xAI SDK呼び出しは `xai_sdk.chat.user` と `xai_sdk.tools.x_search` を使う前提です。
+- 日時範囲は検索クエリ内の `since:` / `until:` ではなく、`x_search(from_date=..., to_date=...)` のツール引数に渡してください。
 - 日本語ハッシュタグは、[docs/plan.md](docs/plan.md) のファイル名ルールに従って生成ファイル名に残してください。
 - プロジェクトで仮想環境用コマンドを定義するまでは、例や確認コマンドでは `python3` を使ってください。
 

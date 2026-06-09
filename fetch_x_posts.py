@@ -15,11 +15,12 @@ from typing import Any
 JST = timezone(timedelta(hours=9))
 UTC = timezone.utc
 RESUME_VERSION = 1
-DEFAULT_MODEL = "grok-4.3-fast"
+DEFAULT_MODEL = "grok-4.3"
 DEFAULT_LIMIT = 100
 DEFAULT_SLEEP_SECONDS = 1.5
 DEFAULT_MAX_RETRIES = 5
 DEFAULT_SAVE_EVERY = 100
+SEARCH_MODES = ("Latest", "Top")
 
 
 class ConfigError(ValueError):
@@ -60,10 +61,12 @@ class AppConfig:
     temp_path: Path
     limit: int
     model: str
+    search_mode: str
     sleep_seconds: float
     max_retries: int
     save_every: int
     no_resume: bool
+    debug_response_path: Path | None
     api_key: str
 
 
@@ -126,7 +129,7 @@ def default_temp_path(output_path: Path) -> Path:
 
 
 def build_query(hashtag: str, start_utc_query: str, end_utc_query: str, max_id: str | None = None) -> str:
-    query = f"{hashtag} since:{start_utc_query} until:{end_utc_query}"
+    query = hashtag
     if max_id:
         query += f" max_id:{max_id}"
     return query
@@ -141,10 +144,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--temp", help="途中保存JSONの保存先。省略時は出力ファイル名から自動生成。")
     parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help=f"1回あたりの取得件数。デフォルト: {DEFAULT_LIMIT}")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"使用モデル。デフォルト: {DEFAULT_MODEL}")
+    parser.add_argument("--search-mode", choices=SEARCH_MODES, default="Latest", help="X検索モード。デフォルト: Latest")
     parser.add_argument("--sleep", type=float, default=DEFAULT_SLEEP_SECONDS, help=f"API呼び出し間隔秒。デフォルト: {DEFAULT_SLEEP_SECONDS}")
     parser.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES, help=f"APIエラー時の最大リトライ回数。デフォルト: {DEFAULT_MAX_RETRIES}")
     parser.add_argument("--save-every", type=int, default=DEFAULT_SAVE_EVERY, help=f"一時保存の件数目安。デフォルト: {DEFAULT_SAVE_EVERY}")
     parser.add_argument("--no-resume", action="store_true", help="一時ファイルが存在しても再開せず新規取得する。")
+    parser.add_argument("--debug-response", help="最初のAPIレスポンスを指定パスにJSON保存する。レスポンス形状の調査用。")
     return parser.parse_args(argv)
 
 
@@ -173,10 +178,12 @@ def build_config(args: argparse.Namespace) -> AppConfig:
         temp_path=temp_path,
         limit=args.limit,
         model=args.model,
+        search_mode=args.search_mode,
         sleep_seconds=args.sleep,
         max_retries=args.max_retries,
         save_every=args.save_every,
         no_resume=args.no_resume,
+        debug_response_path=Path(args.debug_response) if args.debug_response else None,
         api_key=api_key,
     )
 
@@ -243,6 +250,44 @@ def parse_json_text(value: str) -> Any | None:
         return json.loads(stripped)
     except json.JSONDecodeError:
         return None
+
+
+def json_safe_with_parsed_json_text(value: Any) -> Any:
+    safe = json_safe(value)
+    if isinstance(safe, str):
+        parsed = parse_json_text(safe)
+        return parsed if parsed is not None else safe
+    return safe
+
+
+def response_content(response: Any) -> str:
+    content = getattr(response, "content", "")
+    return content if isinstance(content, str) else str(content or "")
+
+
+def response_citations(response: Any) -> list[Any]:
+    if not hasattr(response, "citations"):
+        return []
+    citations = json_safe_with_parsed_json_text(getattr(response, "citations"))
+    return citations if isinstance(citations, list) else []
+
+
+def is_empty_search_response(response: Any) -> bool:
+    content = response_content(response)
+    if response_citations(response):
+        return False
+    empty_markers = (
+        "見つかりませんでした",
+        "該当するXポストは見つかりません",
+        "該当するポストは見つかりません",
+        "no matching",
+        "no relevant",
+        "no x posts",
+        "no posts",
+        "not found",
+    )
+    content_lower = content.lower()
+    return any(marker in content_lower for marker in empty_markers)
 
 
 def looks_like_post(value: Any) -> bool:
@@ -509,6 +554,24 @@ def save_json(path: Path, data: dict[str, Any]) -> None:
         file.write("\n")
 
 
+def debug_response_data(response: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "content": None,
+        "citations": None,
+        "inline_citations": None,
+        "tool_calls": None,
+        "plain": to_plain(response, max_depth=12),
+        "json_safe": json_safe(response),
+    }
+    for field in ("content", "citations", "inline_citations", "tool_calls"):
+        if hasattr(response, field):
+            try:
+                fields[field] = json_safe_with_parsed_json_text(getattr(response, field))
+            except Exception as exc:
+                fields[field] = f"<failed to serialize {field}: {exc}>"
+    return fields
+
+
 def save_resume_state(config: AppConfig, state: FetchState) -> None:
     data = {
         "version": RESUME_VERSION,
@@ -582,24 +645,26 @@ def create_xai_client(api_key: str) -> Any:
     return Client(api_key=api_key)
 
 
-def call_x_keyword_search(client: Any, model: str, query: str, limit: int) -> Any:
-    return client.chat.create(
+def call_x_search(client: Any, model: str, query: str, limit: int, date_range: DateRange, search_mode: str) -> Any:
+    try:
+        from xai_sdk.chat import user
+        from xai_sdk.tools import x_search
+    except ImportError as exc:
+        raise RuntimeError("xai-sdk の chat/tools モジュールが見つかりません。`pip install -U xai-sdk` を実行してください。") from exc
+
+    chat = client.chat.create(
         model=model,
-        messages=[
-            {
-                "role": "user",
-                "content": "指定された検索条件に一致するXポストをLatest順で取得してください。",
-            }
-        ],
-        tools=[
-            {
-                "type": "x_keyword_search",
-                "query": query,
-                "limit": limit,
-                "mode": "Latest",
-            }
-        ],
+        tools=[x_search(from_date=date_range.start_utc, to_date=date_range.end_utc)],
     )
+    chat.append(
+        user(
+            f"次の検索条件に一致するXポストを{search_mode}順で取得してください。\n"
+            f"検索条件: {query}\n"
+            f"検索モード: {search_mode}\n"
+            f"最大件数の目安: {limit}件"
+        )
+    )
+    return chat.sample()
 
 
 def print_start_log(config: AppConfig) -> None:
@@ -632,7 +697,10 @@ def fetch_posts(config: AppConfig) -> int:
         response = None
         for attempt in range(config.max_retries + 1):
             try:
-                response = call_x_keyword_search(client, config.model, query, config.limit)
+                response = call_x_search(client, config.model, query, config.limit, config.date_range, config.search_mode)
+                if page == 1 and config.debug_response_path:
+                    save_json(config.debug_response_path, debug_response_data(response))
+                    print(f"デバッグレスポンスを保存しました: {config.debug_response_path}")
                 break
             except Exception as exc:
                 if attempt >= config.max_retries:
@@ -646,7 +714,10 @@ def fetch_posts(config: AppConfig) -> int:
 
         raw_posts = extract_posts(response)
         if not raw_posts:
-            end_reason = "APIレスポンスからポストが抽出できませんでした。"
+            if is_empty_search_response(response):
+                end_reason = "検索結果が0件でした。"
+            else:
+                end_reason = "APIレスポンスからポストが抽出できませんでした。"
             break
 
         new_posts: list[dict[str, Any]] = []

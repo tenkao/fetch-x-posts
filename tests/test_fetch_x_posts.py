@@ -1,5 +1,7 @@
 import json
+import sys
 import tempfile
+import types
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -36,7 +38,7 @@ class FetchXPostsTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            "#some_hash_tag since:2026-06-06_07:30:00_UTC until:2026-06-06_12:00:00_UTC max_id:123",
+            "#some_hash_tag max_id:123",
             query,
         )
 
@@ -76,7 +78,7 @@ class FetchXPostsTests(unittest.TestCase):
                                 "id": "call_123",
                                 "type": "function",
                                 "function": {
-                                    "name": "x_keyword_search",
+                                    "name": "x_search",
                                     "result": json.dumps({"posts": [{"id": "1", "text": "a"}]}),
                                 }
                             }
@@ -100,7 +102,7 @@ class FetchXPostsTests(unittest.TestCase):
                                 "id": "call_fake_post",
                                 "type": "function",
                                 "function": {
-                                    "name": "x_keyword_search",
+                                    "name": "x_search",
                                     "arguments": json.dumps(
                                         {
                                             "posts": [
@@ -131,6 +133,104 @@ class FetchXPostsTests(unittest.TestCase):
         self.assertFalse(fxp.looks_like_post({"id": "call_123"}))
         self.assertTrue(fxp.looks_like_post({"id": "123", "text": "actual post"}))
 
+    def test_call_x_search_uses_xai_sdk_chat_helpers(self):
+        chat_module = types.ModuleType("xai_sdk.chat")
+        tools_module = types.ModuleType("xai_sdk.tools")
+        chat_module.user = lambda content: {"kind": "user", "content": content}
+        tools_module.x_search = lambda **kwargs: {"type": "x_search", **kwargs}
+
+        class FakeConversation:
+            def __init__(self):
+                self.messages = []
+
+            def append(self, message):
+                self.messages.append(message)
+
+            def sample(self):
+                return {"messages": self.messages}
+
+        class FakeChat:
+            def __init__(self):
+                self.created_with = None
+                self.conversation = FakeConversation()
+
+            def create(self, **kwargs):
+                self.created_with = kwargs
+                return self.conversation
+
+        class FakeClient:
+            def __init__(self):
+                self.chat = FakeChat()
+
+        old_modules = {name: sys.modules.get(name) for name in ("xai_sdk.chat", "xai_sdk.tools")}
+        sys.modules["xai_sdk.chat"] = chat_module
+        sys.modules["xai_sdk.tools"] = tools_module
+        try:
+            client = FakeClient()
+            date_range = fxp.parse_date_range("2026-06-06 16:30", "2026-06-06 21:00")
+            response = fxp.call_x_search(client, "grok-4.3", "#猫の日", 100, date_range, "Top")
+        finally:
+            for name, old_module in old_modules.items():
+                if old_module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = old_module
+
+        self.assertEqual(
+            {
+                "model": "grok-4.3",
+                "tools": [
+                    {
+                        "type": "x_search",
+                        "from_date": date_range.start_utc,
+                        "to_date": date_range.end_utc,
+                    }
+                ],
+            },
+            client.chat.created_with,
+        )
+        self.assertEqual("user", response["messages"][0]["kind"])
+        self.assertIn("#猫の日", response["messages"][0]["content"])
+        self.assertIn("検索モード: Top", response["messages"][0]["content"])
+        self.assertIn("100", response["messages"][0]["content"])
+
+    def test_debug_response_data_includes_common_response_fields(self):
+        class FakeResponse:
+            content = "回答本文"
+            citations = ["https://x.com/i/status/123"]
+            inline_citations = []
+
+        data = fxp.debug_response_data(FakeResponse())
+
+        self.assertEqual("回答本文", data["content"])
+        self.assertEqual(["https://x.com/i/status/123"], data["citations"])
+        self.assertIn("plain", data)
+        self.assertIn("json_safe", data)
+
+    def test_debug_response_data_parses_json_string_citations(self):
+        class FakeResponse:
+            content = "該当するXポストは見つかりませんでした。"
+            citations = '["https://x.com/i/status/123"]'
+            inline_citations = []
+
+        data = fxp.debug_response_data(FakeResponse())
+
+        self.assertEqual(["https://x.com/i/status/123"], data["citations"])
+
+    def test_empty_search_response_detection(self):
+        class FakeResponse:
+            content = "該当するXポストは見つかりませんでした。"
+            citations = "[]"
+
+        self.assertTrue(fxp.is_empty_search_response(FakeResponse()))
+
+    def test_empty_search_response_detection_requires_no_citations(self):
+        class FakeResponse:
+            content = "該当するXポストは見つかりませんでした。"
+            citations = '["https://x.com/i/status/123"]'
+
+        self.assertFalse(fxp.is_empty_search_response(FakeResponse()))
+
     def test_resume_file_condition_mismatch_raises(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir) / "resume.temp.json"
@@ -142,11 +242,13 @@ class FetchXPostsTests(unittest.TestCase):
                 output_path=output_path,
                 temp_path=temp_path,
                 limit=100,
-                model="grok-4.3-fast",
+                model="grok-4.3",
+                search_mode="Latest",
                 sleep_seconds=0,
                 max_retries=0,
                 save_every=100,
                 no_resume=False,
+                debug_response_path=None,
                 api_key="dummy",
             )
             bad_data = {
@@ -171,11 +273,13 @@ class FetchXPostsTests(unittest.TestCase):
             output=None,
             temp=None,
             limit=100,
-            model="grok-4.3-fast",
+            model="grok-4.3",
+            search_mode="Latest",
             sleep=1.5,
             max_retries=5,
             save_every=100,
             no_resume=False,
+            debug_response=None,
         )
         old_value = fxp.os.environ.get("XAI_API_KEY")
         fxp.os.environ["XAI_API_KEY"] = "dummy"
@@ -189,6 +293,34 @@ class FetchXPostsTests(unittest.TestCase):
 
         self.assertEqual(Path("x_posts_猫の日_20260606_1630.json"), config.output_path)
         self.assertEqual(Path("x_posts_猫の日_20260606_1630.temp.json"), config.temp_path)
+
+    def test_build_config_accepts_debug_response_path(self):
+        args = Namespace(
+            hashtag="#猫の日",
+            start_jst="2026-06-06 16:30",
+            end_jst="2026-06-06 21:00",
+            output=None,
+            temp=None,
+            limit=100,
+            model="grok-4.3",
+            search_mode="Latest",
+            sleep=1.5,
+            max_retries=5,
+            save_every=100,
+            no_resume=False,
+            debug_response="debug_response.json",
+        )
+        old_value = fxp.os.environ.get("XAI_API_KEY")
+        fxp.os.environ["XAI_API_KEY"] = "dummy"
+        try:
+            config = fxp.build_config(args)
+        finally:
+            if old_value is None:
+                fxp.os.environ.pop("XAI_API_KEY", None)
+            else:
+                fxp.os.environ["XAI_API_KEY"] = old_value
+
+        self.assertEqual(Path("debug_response.json"), config.debug_response_path)
 
 
 if __name__ == "__main__":

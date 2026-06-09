@@ -8,8 +8,8 @@ venv/
 
 x_posts_*.json
 *.temp.json
+debug_response*.json
 
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-

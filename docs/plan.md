@@ -6,10 +6,10 @@
 
 ### 2. 前提
 
-- 取得には xAI Grok API の `x_keyword_search` ツールを使う。
+- 取得には xAI Grok API の `x_search` ツールを使う。
 - APIキーはコードに直書きせず、環境変数 `XAI_API_KEY` から読む。
 - ユーザーはJSTで日時を指定する。
-- スクリプト側でJSTをUTCへ変換し、検索クエリにはUTC日時を使う。
+- スクリプト側でJSTをUTCへ変換し、日時範囲は `x_search(from_date=..., to_date=...)` のツール引数に渡す。
 - 実API呼び出しは、ユーザーが明示的に依頼した場合のみ行う。
 - API仕様やレスポンス形状は変更される可能性があるため、API呼び出し部分とレスポンス抽出部分は分離する。
 
@@ -17,8 +17,8 @@
 
 - 指定ハッシュタグを含むポストを取得する。
 - 指定開始日時から指定終了日時までの範囲を対象にする。
-- 検索は `Latest` モードを使う。
-- 検索クエリには `since:` / `until:` を含める。
+- 検索モードは `Latest` または `Top` を指定できる。
+- 検索クエリには日時演算子を含めず、ハッシュタグとページング用の追加条件のみを含める。
 - 必要に応じて `max_id:` を使い、古い投稿へページングする。
 - Post IDを基準に重複排除する。
 - 取得済みデータを一時ファイルへ定期保存する。
@@ -48,11 +48,14 @@ CLI引数:
 - `--output`: 任意。指定した場合、そのパスに最終JSONを保存する。省略時は自動生成する。
 - `--temp`: 任意。指定した場合、そのパスを一時保存に使う。省略時は最終JSONファイル名から自動生成する。
 - `--limit`: 任意。デフォルト `100`。
-- `--model`: 任意。デフォルト `grok-4.3-fast`。
+- `--model`: 任意。デフォルト `grok-4.3`。
+- `--search-mode`: 任意。`Latest` または `Top`。デフォルト `Latest`。
 - `--sleep`: 任意。デフォルト `1.5` 秒。
 - `--max-retries`: 任意。デフォルト `5`。
 - `--save-every`: 任意。デフォルト `100`。
 - `--no-resume`: 任意。一時ファイルが存在しても再開せず新規取得する。
+- `--debug-response`: 任意。最初のAPIレスポンスを指定パスへJSON保存し、レスポンス形状の調査に使う。
+  - `citations` がJSON文字列で返った場合は、JSON配列として保存する。
 
 ### 5. 日時仕様
 
@@ -60,7 +63,8 @@ CLI引数:
 - `YYYY-MM-DD HH:MM` と `YYYY-MM-DD HH:MM:SS` を受け付ける。
 - `YYYY-MM-DDTHH:MM` と `YYYY-MM-DDTHH:MM:SS` も受け付ける。
 - `start-jst` は `end-jst` より前でなければならない。
-- 検索クエリに使うUTC文字列は `YYYY-MM-DD_HH:MM:SS_UTC` 形式にする。
+- `x_search` に渡す日時はUTCの `datetime` として扱う。
+- 一時ファイルやログで使うUTC検索文字列表現は `YYYY-MM-DD_HH:MM:SS_UTC` 形式にする。
 
 例:
 
@@ -115,18 +119,19 @@ x_posts_猫の日_20260606_1630.json
 基本形:
 
 ```text
-#some_hash_tag since:2026-06-06_07:30:00_UTC until:2026-06-06_12:00:00_UTC
+#some_hash_tag
 ```
 
 ページング時:
 
 ```text
-#some_hash_tag since:2026-06-06_07:30:00_UTC until:2026-06-06_12:00:00_UTC max_id:1234567890
+#some_hash_tag max_id:1234567890
 ```
 
 注意:
 
-- `max_id` の有効性はGrok API / `x_keyword_search` 側の挙動に依存する。
+- 日時範囲はクエリ文字列の `since:` / `until:` ではなく、`x_search(from_date=..., to_date=...)` のツール引数で制約する。
+- `max_id` の有効性はGrok API / `x_search` 側の挙動に依存する。
 - `max_id` には、前回レスポンス内で確認できた最小のPost IDを使う。
 - 同じPost IDを再取得する可能性があるため、必ず重複排除を行う。
 
@@ -139,7 +144,7 @@ x_posts_猫の日_20260606_1630.json
 5. 出力ファイル名と一時ファイル名を決定する。
 6. 一時ファイルが存在し、`--no-resume` が指定されていなければ再開データを読み込む。
 7. 検索クエリを構築する。
-8. `x_keyword_search` を `Latest` モードで実行する。
+8. `x_search` を使い、日時範囲はツール引数、ハッシュタグ、検索モード、`max_id` はプロンプトとして渡して実行する。
 9. APIレスポンスからポスト配列を抽出する。
 10. ポストを正規化する。
 11. Post IDで重複排除し、新規ポストだけを蓄積する。
@@ -154,6 +159,7 @@ x_posts_猫の日_20260606_1630.json
 以下のいずれかで取得を終了する。
 
 - APIレスポンスからポストが抽出できなかった。
+- `x_search` が成功し、本文と引用情報から検索結果0件と判断できた。
 - レスポンス内に新規Post IDがなかった。
 - `max_id` を更新できなかった。
 - リトライ上限に達した。
@@ -190,7 +196,7 @@ x_posts_猫の日_20260606_1630.json
 
 ```json
 {
-  "query": "#some_hash_tag since:2026-06-06_07:30:00_UTC until:2026-06-06_12:00:00_UTC",
+  "query": "#some_hash_tag",
   "hashtag": "#some_hash_tag",
   "start_jst": "2026-06-06T16:30:00+09:00",
   "end_jst": "2026-06-06T21:00:00+09:00",
@@ -279,4 +285,25 @@ XAI_API_KEY="..." python3 fetch_x_posts.py \
   --start-jst "2026-06-06 16:30" \
   --end-jst "2026-06-06 21:00" \
   --output /Users/tenkao/Desktop/x_posts_猫の日_20260606_1630.json
+```
+
+APIレスポンス形状を確認する場合:
+
+```bash
+XAI_API_KEY="..." python3 fetch_x_posts.py \
+  --hashtag "#猫の日" \
+  --start-jst "2026-06-06 16:30" \
+  --end-jst "2026-06-06 21:00" \
+  --debug-response debug_response.json
+```
+
+Top検索で試す場合:
+
+```bash
+XAI_API_KEY="..." python3 fetch_x_posts.py \
+  --hashtag "#学マス2nd_HIF_DAY1" \
+  --start-jst "2026-06-06 16:50" \
+  --end-jst "2026-06-06 21:00" \
+  --search-mode Top \
+  --debug-response debug_response_gakumas_top.json
 ```
