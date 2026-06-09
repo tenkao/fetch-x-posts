@@ -23,4 +23,26 @@
 python3 -m py_compile fetch_x_posts.py
 ```
 
-- テストを追加した場合は、完了報告前に該当する `pytest` コマンドを実行してください。
+- テストを追加した場合は、完了報告前に該当するテストコマンドを実行してください。現状は以下を使います。
+
+```bash
+python3 -m unittest tests/test_fetch_x_posts.py
+```
+
+## コミットルール
+
+- ユーザーにコミットを依頼された場合のみコミットしてください。
+- コミット前に `git status --short` と `git diff --stat` で対象差分を確認してください。
+- Pythonコードを含むコミットでは、最低限 `python3 -m py_compile fetch_x_posts.py` と `python3 -m unittest tests/test_fetch_x_posts.py` を実行してください。
+- コミットメッセージは日本語で書いてください。
+- 件名は Conventional Commits 風に `type: 要約` の形式にしてください。
+- 主な `type` は以下を使ってください。
+  - `feat`: 機能追加
+  - `fix`: 不具合修正
+  - `docs`: ドキュメントのみの変更
+  - `test`: テスト追加・修正
+  - `refactor`: 振る舞いを変えない整理
+  - `chore`: 開発環境や雑務
+- 件名は短く具体的にしてください。例: `feat: Xポスト取得CLIを実装`
+- 本文には、何を変更したかと、必要なら理由や確認内容を簡潔に書いてください。
+- 無関係な変更を同じコミットに混ぜないでください。
