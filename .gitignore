@@ -6,6 +6,8 @@ __pycache__/
 .venv/
 venv/
 
+docs/retro/
+
 x_posts_*.json
 *.temp.json
 debug_response*.json
